@@ -1,0 +1,232 @@
+@page "/"
+@rendermode InteractiveServer
+@using Microsoft.AspNetCore.SignalR.Client
+@inject NavigationManager Navigation
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<PageTitle>Team Chat</PageTitle>
+
+<div class="chat-page">
+
+    @if (!hasJoined)
+    {
+        <div class="auth-card">
+            <div class="accent-bar"></div>
+            <div class="auth-body">
+                <span class="eyebrow">Team Chat</span>
+                <h1>Join the conversation</h1>
+                <p class="subtitle">Pick a display name to connect to the live room.</p>
+
+                <div class="join-form">
+                    <input class="name-input" @bind="displayName" @bind:event="oninput"
+                           placeholder="e.g. Farhan Ahmed" maxlength="24"
+                           @onkeyup="HandleJoinKeyUp" />
+                    <button class="btn-primary" @onclick="Join" disabled="@(string.IsNullOrWhiteSpace(displayName) || !IsConnected)">
+                        @(IsConnected ? "Join chat" : "Connecting…")
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+    else
+    {
+        <div class="chat-card">
+            <div class="accent-bar"></div>
+
+            <header class="chat-header">
+                <div class="header-identity">
+                    <div class="avatar" style="background:@AvatarColor(displayName)">@Initials(displayName)</div>
+                    <div class="header-text">
+                        <h1>Team Chat</h1>
+                        <span class="connection @(IsConnected ? "is-online" : "is-offline")">
+                            <span class="dot"></span>
+                            @(IsConnected ? "Live" : "Reconnecting…")
+                        </span>
+                    </div>
+                </div>
+                <span class="member-pill">@onlineHint</span>
+            </header>
+
+            <div class="chat-messages" id="messages-panel">
+                @if (messages.Count == 0)
+                {
+                    <div class="empty-state">
+                        <p>No messages yet.</p>
+                        <span>Say hello to start the conversation.</span>
+                    </div>
+                }
+                else
+                {
+                    @foreach (var msg in messages)
+                    {
+                        @if (msg.IsSystem)
+                        {
+                            <div class="system-row"><span>@msg.Text</span></div>
+                        }
+                        else
+                        {
+                            <div class="message-row @(msg.User == displayName ? "mine" : "theirs")">
+                                @if (msg.User != displayName)
+                                {
+                                    <div class="avatar small" style="background:@AvatarColor(msg.User)">@Initials(msg.User)</div>
+                                }
+                                <div class="bubble @(msg.User == displayName ? "bubble-mine" : "bubble-theirs")">
+                                    @if (msg.User != displayName)
+                                    {
+                                        <span class="bubble-name">@msg.User</span>
+                                    }
+                                    <p>@msg.Text</p>
+                                    <span class="bubble-time">@msg.Time</span>
+                                </div>
+                            </div>
+                        }
+                    }
+                }
+            </div>
+
+            <footer class="chat-input">
+                <input @bind="messageInput" @bind:event="oninput" @onkeyup="HandleSendKeyUp"
+                       placeholder="@(IsConnected ? "Write a message…" : "Connecting…")"
+                       disabled="@(!IsConnected)" />
+                <button class="btn-send" @onclick="Send" disabled="@(!IsConnected || string.IsNullOrWhiteSpace(messageInput))">
+                    Send
+                </button>
+            </footer>
+        </div>
+    }
+</div>
+
+@code {
+    private HubConnection? hubConnection;
+    private readonly List<ChatMessage> messages = new();
+    private string messageInput = "";
+    private string displayName = "";
+    private bool hasJoined = false;
+    private string onlineHint = "";
+
+    private bool IsConnected => hubConnection?.State == HubConnectionState.Connected;
+
+    protected override async Task OnInitializedAsync()
+    {
+        hubConnection = new HubConnectionBuilder()
+            .WithUrl(Navigation.ToAbsoluteUri("/chathub"))
+            .WithAutomaticReconnect()
+            .Build();
+
+        hubConnection.On<string, string, string>("ReceiveMessage", async (user, text, time) =>
+        {
+            messages.Add(new ChatMessage { User = user, Text = text, Time = time });
+            await InvokeAsync(StateHasChanged);
+            await ScrollToBottom();
+        });
+
+        hubConnection.On<string, string>("ReceiveSystemMessage", async (text, time) =>
+        {
+            messages.Add(new ChatMessage { IsSystem = true, Text = text, Time = time });
+            await InvokeAsync(StateHasChanged);
+            await ScrollToBottom();
+        });
+
+        hubConnection.On<int>("PresenceUpdated", async count =>
+        {
+            onlineHint = count == 1 ? "1 online" : $"{count} online";
+            await InvokeAsync(StateHasChanged);
+        });
+
+        hubConnection.Reconnecting += _ => InvokeAsync(StateHasChanged);
+        hubConnection.Reconnected += _ => InvokeAsync(StateHasChanged);
+
+        await hubConnection.StartAsync();
+    }
+
+    private async Task Join()
+    {
+        if (hubConnection is null || string.IsNullOrWhiteSpace(displayName))
+        {
+            return;
+        }
+
+        hasJoined = true;
+        await hubConnection.SendAsync("Announce", displayName.Trim());
+    }
+
+    private async Task HandleJoinKeyUp(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await Join();
+        }
+    }
+
+    private async Task Send()
+    {
+        if (hubConnection is not null && IsConnected && !string.IsNullOrWhiteSpace(messageInput))
+        {
+            var textToSend = messageInput.Trim();
+            messageInput = "";
+            await hubConnection.SendAsync("SendMessage", displayName, textToSend);
+        }
+    }
+
+    private async Task HandleSendKeyUp(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+        {
+            await Send();
+        }
+    }
+
+    private async Task ScrollToBottom()
+    {
+        try
+        {
+            await JS.InvokeVoidAsync("chatInterop.scrollToBottom", "messages-panel");
+        }
+        catch
+        {
+            // Ignore during prerender / before the JS module is ready.
+        }
+    }
+
+    private static string Initials(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return "?";
+        }
+
+        var parts = name.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2
+            ? $"{parts[0][0]}{parts[1][0]}".ToUpperInvariant()
+            : name.Trim()[..Math.Min(2, name.Trim().Length)].ToUpperInvariant();
+    }
+
+    private static string AvatarColor(string name)
+    {
+        string[] palette = { "#106A66", "#C89B3C", "#3D6EA5", "#7A5AA3", "#B0563F", "#4A8B6F" };
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return palette[0];
+        }
+
+        var hash = Math.Abs(name.GetHashCode());
+        return palette[hash % palette.Length];
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (hubConnection is not null)
+        {
+            await hubConnection.DisposeAsync();
+        }
+    }
+
+    private class ChatMessage
+    {
+        public string User { get; set; } = "";
+        public string Text { get; set; } = "";
+        public string Time { get; set; } = "";
+        public bool IsSystem { get; set; }
+    }
+}
